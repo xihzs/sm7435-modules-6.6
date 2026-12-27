@@ -2300,6 +2300,8 @@ fts_panel_notifier_callback(enum panel_event_notifier_tag tag,
 		fts_ts_suspend(ts_data->dev);
 		break;
 	case DRM_PANEL_EVENT_FPS_CHANGE:
+		if (notification->notif_data.early_trigger)
+			break;
 		FTS_DEBUG(
 			"shashank:Received fps change old fps:%d new fps:%d\n",
 			notification->notif_data.old_fps,
