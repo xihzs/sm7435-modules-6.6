@@ -33,6 +33,7 @@
 * 1.Included header files
 *****************************************************************************/
 #include "focaltech_core.h"
+#include <linux/power_supply.h>
 
 /*****************************************************************************
 * 2.Private constant and macro definitions using #define
@@ -353,19 +354,86 @@ static struct attribute_group fts_touch_mode_group = {
 	.attrs = fts_touch_mode_attrs,
 };
 
+static struct fts_ts_data *g_fts_ex_ts;
+static struct notifier_block g_fts_psy_nb;
+static struct work_struct g_fts_charger_work;
+static bool g_fts_psy_registered;
+
+static bool fts_is_charger_online(void)
+{
+	static const char *const names[] = { "usb", "ac" };
+	union power_supply_propval val = { 0 };
+	struct power_supply *psy;
+	bool online = false;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		psy = power_supply_get_by_name(names[i]);
+		if (!psy)
+			continue;
+		if (power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE,
+					      &val) == 0 &&
+		    val.intval > 0) {
+			online = true;
+			power_supply_put(psy);
+			break;
+		}
+		power_supply_put(psy);
+	}
+	return online;
+}
+
+static int fts_ex_mode_switch(enum _ex_mode mode, int value);
+
+static void fts_charger_work_fn(struct work_struct *work)
+{
+	struct fts_ts_data *ts_data = g_fts_ex_ts;
+	bool online;
+
+	if (!ts_data || !ts_data->input_dev || ts_data->suspended ||
+	    ts_data->fw_loading)
+		return;
+
+	online = fts_is_charger_online();
+	mutex_lock(&ts_data->input_dev->mutex);
+	if (ts_data->charger_mode != online) {
+		ts_data->charger_mode = online;
+		fts_ex_mode_switch(MODE_CHARGER, online ? ENABLE : DISABLE);
+		FTS_INFO("auto charger mode: %s", online ? "On" : "Off");
+	}
+	mutex_unlock(&ts_data->input_dev->mutex);
+}
+
+static int fts_psy_notifier_cb(struct notifier_block *nb, unsigned long event,
+			       void *ptr)
+{
+	struct power_supply *psy = ptr;
+
+	if (event != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc ||
+	    !psy->desc->name)
+		return NOTIFY_OK;
+
+	if (!strcmp(psy->desc->name, "usb") ||
+	    !strcmp(psy->desc->name, "ac") ||
+	    !strcmp(psy->desc->name, "battery")) {
+		schedule_work(&g_fts_charger_work);
+	}
+	return NOTIFY_OK;
+}
+
 int fts_ex_mode_recovery(struct fts_ts_data *ts_data)
 {
-	if (ts_data->glove_mode) {
-		fts_ex_mode_switch(MODE_GLOVE, ENABLE);
-	}
+	/* Always sync glove/charger registers because FW may reset 0xC0 to 1. */
+	fts_ex_mode_switch(MODE_GLOVE, ts_data->glove_mode ? ENABLE : DISABLE);
 
 	if (ts_data->cover_mode) {
 		fts_ex_mode_switch(MODE_COVER, ENABLE);
 	}
 
-	if (ts_data->charger_mode) {
-		fts_ex_mode_switch(MODE_CHARGER, ENABLE);
-	}
+	fts_ex_mode_switch(MODE_CHARGER,
+			   ts_data->charger_mode ? ENABLE : DISABLE);
+	if (g_fts_psy_registered)
+		schedule_work(&g_fts_charger_work);
 
 	if (ts_data->earphone_mode) {
 		fts_ex_mode_switch(MODE_EARPHONE, ENABLE);
@@ -382,11 +450,25 @@ int fts_ex_mode_init(struct fts_ts_data *ts_data)
 {
 	int ret = 0;
 
+	g_fts_ex_ts = ts_data;
 	ts_data->glove_mode = DISABLE;
 	ts_data->cover_mode = DISABLE;
-	ts_data->charger_mode = DISABLE;
+	ts_data->charger_mode = fts_is_charger_online();
 	ts_data->earphone_mode = DISABLE;
 	ts_data->edgepalm_mode = DISABLE;
+
+	/* Clear FW-default glove mode (0xC0=1) and sync charger noise filter. */
+	fts_ex_mode_switch(MODE_GLOVE, DISABLE);
+	fts_ex_mode_switch(MODE_CHARGER,
+			   ts_data->charger_mode ? ENABLE : DISABLE);
+
+	INIT_WORK(&g_fts_charger_work, fts_charger_work_fn);
+	g_fts_psy_nb.notifier_call = fts_psy_notifier_cb;
+	if (power_supply_reg_notifier(&g_fts_psy_nb) == 0) {
+		g_fts_psy_registered = true;
+	} else {
+		FTS_ERROR("register power_supply notifier fail");
+	}
 
 	ret = sysfs_create_group(&ts_data->dev->kobj, &fts_touch_mode_group);
 	if (ret < 0) {
@@ -402,6 +484,12 @@ int fts_ex_mode_init(struct fts_ts_data *ts_data)
 
 int fts_ex_mode_exit(struct fts_ts_data *ts_data)
 {
+	if (g_fts_psy_registered) {
+		power_supply_unreg_notifier(&g_fts_psy_nb);
+		g_fts_psy_registered = false;
+	}
+	cancel_work_sync(&g_fts_charger_work);
+	g_fts_ex_ts = NULL;
 	sysfs_remove_group(&ts_data->dev->kobj, &fts_touch_mode_group);
 	return 0;
 }
